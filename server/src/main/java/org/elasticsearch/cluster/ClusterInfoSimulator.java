@@ -17,6 +17,7 @@ import org.elasticsearch.cluster.routing.ShardMovementWriteLoadSimulator;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.cluster.routing.allocation.RoutingAllocation;
+import org.elasticsearch.common.util.CopyOnFirstWriteMap;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.shard.ShardId;
@@ -40,8 +41,7 @@ public class ClusterInfoSimulator {
 
     private final Map<String, DiskUsage> leastAvailableSpaceUsage;
     private final Map<String, DiskUsage> mostAvailableSpaceUsage;
-    /** Immutable, with each version sharing its entries with the last, so reading the cluster info does not copy the sizes. */
-    private LayeredSizeMap shardSizes;
+    private final CopyOnFirstWriteMap<String, Long> shardSizes;
     private final Map<String, NodeHeapMetrics> initialNodeHeapMetrics;
     private final Map<ShardId, ShardAndIndexHeapUsage> estimatedShardHeapUsages;
     private final ShardAndIndexHeapUsage defaultShardHeapUsageForShardsWithoutMetrics;
@@ -52,7 +52,7 @@ public class ClusterInfoSimulator {
         this.allocation = allocation;
         this.leastAvailableSpaceUsage = getAdjustedDiskSpace(allocation, allocation.clusterInfo().getNodeLeastAvailableDiskUsages());
         this.mostAvailableSpaceUsage = getAdjustedDiskSpace(allocation, allocation.clusterInfo().getNodeMostAvailableDiskUsages());
-        this.shardSizes = LayeredSizeMap.of(allocation.clusterInfo().shardSizes);
+        this.shardSizes = new CopyOnFirstWriteMap<>(allocation.clusterInfo().shardSizes);
         this.initialNodeHeapMetrics = allocation.clusterInfo().getNodeHeapMetrics();
         this.estimatedShardHeapUsages = allocation.clusterInfo().getEstimatedShardHeapUsages();
         this.defaultShardHeapUsageForShardsWithoutMetrics = allocation.clusterInfo().getDefaultShardHeapUsageForShardsWithoutMetrics();
@@ -128,10 +128,7 @@ public class ClusterInfoSimulator {
                 if (shouldReserveSpaceForInitializingShard(shard, allocation.metadata())) {
                     modifyDiskUsage(shard.currentNodeId(), -size);
                 }
-                shardSizes = shardSizes.with(
-                    shardIdentifierFromRouting(shard),
-                    project.getIndexSafe(shard.index()).ignoreDiskWatermarks() ? 0 : size
-                );
+                shardSizes.put(shardIdentifierFromRouting(shard), project.getIndexSafe(shard.index()).ignoreDiskWatermarks() ? 0 : size);
             }
         }
 
@@ -304,7 +301,7 @@ public class ClusterInfoSimulator {
             .updateWith(
                 leastAvailableSpaceUsage,
                 mostAvailableSpaceUsage,
-                shardSizes,
+                shardSizes.toImmutableMap(),
                 Map.of(),
                 computeNodeHeapMetrics(),
                 estimatedShardHeapUsages,
