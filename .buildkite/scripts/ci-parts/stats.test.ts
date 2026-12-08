@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 
-import { compositeSearch, executionRows, itemRows, jobFilter, jobItemSums, numberAt, type SearchClient } from "./stats.ts";
+import { compositeSearch, executionRows, itemRows, jobFilter, jobItemSums, numberAt, taskRows, type SearchClient } from "./stats.ts";
 
 // A search client that answers each composite request with the next page and records the requests, standing in for
 // the CI stats cluster.
@@ -41,6 +41,12 @@ describe("stats", () => {
     expect(filter).not.toContain("Job Number");
     expect(JSON.stringify(jobFilter(jobs, false))).not.toContain("RETRY");
     expect(JSON.stringify(jobFilter({ ...jobs, builds: ["197107", "197162"] }))).toContain('"build.values.Job Number.keyword":["197107","197162"]');
+  });
+
+  test("task rows read the median executed duration of each path and type", async () => {
+    const client = fakeClient([[{ key: { p: ":x:test", t: "org.gradle.api.tasks.testing.Test" }, doc_count: 3, d: { values: { "50.0": 1500 } } }]]);
+    expect(await taskRows(client, jobs)).toEqual([{ path: ":x:test", type: "org.gradle.api.tasks.testing.Test", p50Ms: 1500 }]);
+    expect(JSON.stringify(client.requests[0].body)).toContain('"outcome.keyword":["SUCCESS","FAILED"]');
   });
 
   test("executions keep cache hits, skips and retries apart from executed durations", async () => {
