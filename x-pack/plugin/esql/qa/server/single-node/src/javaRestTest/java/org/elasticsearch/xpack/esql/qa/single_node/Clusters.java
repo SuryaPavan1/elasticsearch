@@ -104,8 +104,7 @@ public class Clusters {
             builder.user(ADMIN_USER, ADMIN_PASSWORD, "superuser", true);
         }
         if (shared) {
-            // One cluster per test JVM fork, so that tasks running these suites can use more than one fork
-            builder.sharedPerFork();
+            builder.shared(true);
         }
         return builder.build();
     }
