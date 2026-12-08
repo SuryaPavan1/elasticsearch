@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
@@ -19,10 +20,18 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.function.Function;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataPath;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.DistinctBy;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -39,11 +48,14 @@ import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.Inter
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult.Kind;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationSchema;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
+import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LiteralSelector;
+import org.elasticsearch.xpack.esql.plan.logical.promql.selector.Selector;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -73,7 +85,31 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     private volatile List<Attribute> output;
 
     /** One side of the join: its plan with the key columns defined, and the fields the join matches on. */
-    private record Input(LogicalPlan plan, List<Attribute> fields) {}
+    private record KeyedSide(LogicalPlan plan, List<Attribute> fields) {}
+
+    /**
+     * The operands as the join sees them. A {@code group_right} probes the right operand, so the operator's value still
+     * needs to know which side was the left one.
+     */
+    private record Input(
+        IntermediateResult probe,
+        IntermediateResult build,
+        LogicalPlan probeOperand,
+        LogicalPlan buildOperand,
+        boolean swapped
+    ) {
+        Expression leftValue() {
+            return swapped ? build.value() : probe.value();
+        }
+
+        Expression rightValue() {
+            return swapped ? probe.value() : build.value();
+        }
+
+        Input withSides(IntermediateResult probe, IntermediateResult build) {
+            return new Input(probe, build, probeOperand, buildOperand, swapped);
+        }
+    }
 
     /**
      * Underlying binary operation (e.g. +, -, *, /, etc.) being performed
@@ -115,18 +151,23 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     }
 
     /**
-     * Whether the plan uses the label container functions, see {@link PromqlCommand#enableTsMetaFunctions}: analysis resolves it
+     * Whether the plan uses the time series metadata functions, see {@link PromqlCommand#enableTsMetaFunctions}: analysis resolves it
      * once for the whole command. Only then does the operator drop the metric name as Prometheus does.
      */
     public boolean enableTsMetaFunctions() {
         return enableTsMetaFunctions;
     }
 
-    /** This operator under the analysis' decision on the label container functions. */
+    /** This operator under the analysis' decision on the time series metadata functions. */
     public abstract VectorBinaryOperator withEnableTsMetaFunctions(boolean enableTsMetaFunctions);
 
     public BinaryOp binaryOp() {
         return binaryOp;
+    }
+
+    /** Whether the operator selects left samples by its result rather than computing a new value, as a comparison without bool does. */
+    public boolean filterMode() {
+        return false;
     }
 
     @Override
@@ -151,7 +192,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         }
         Set<String> outputLabels;
         // Labels the translation guarantees as result columns even when no operand declares them as attributes (an
-        // operand can be opaque - its identity packed into `_timeseries` - and the translation materializes or
+        // operand can keep its labels in its time series metadata, and the translation materializes or
         // null-fills the columns): the match keys named by on(...) and the group modifier labels. Ones that resolve
         // against neither operand are declared as synthesized references.
         Set<String> guaranteed = new HashSet<>();
@@ -195,8 +236,13 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         if (dropMetricName) {
             outputLabels.remove(LabelMatcher.NAME);
         }
+        outputLabels.removeIf(MetadataAttribute::isTimeSeriesAttributeName);
 
         List<Attribute> result = new ArrayList<>();
+        Attribute timeSeriesMetadata = keptTimeSeriesMetadata(leftAttrs, rightAttrs);
+        if (timeSeriesMetadata != null) {
+            result.add(timeSeriesMetadata);
+        }
         for (String label : outputLabels) {
             Attribute attr = findAttribute(label, leftAttrs, rightAttrs);
             if (attr != null) {
@@ -210,6 +256,23 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     }
 
     /**
+     * The time series metadata the result keeps, the one of the side whose series the result carries. A one-to-one {@code on}
+     * keeps only the listed labels, so it has none.
+     */
+    private Attribute keptTimeSeriesMetadata(List<Attribute> leftAttrs, List<Attribute> rightAttrs) {
+        if (match.grouping() == Joining.NONE && match.filter() == VectorMatch.Filter.ON) {
+            return null;
+        }
+        List<Attribute> side = match.grouping() == Joining.RIGHT ? rightAttrs : leftAttrs;
+        for (Attribute attribute : side) {
+            if (MetadataAttribute.isTimeSeriesAttributeName(attribute.name())) {
+                return attribute;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Whether both operands declare concrete label sets that differ by name. Prometheus default matching compares each
      * pair's actual label sets, so such operands cannot fold into one aggregate over shared grouping keys; they
      * translate as a join, which yields the empty vector unless the differing labels are null on both sides.
@@ -220,14 +283,14 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         }
         List<Attribute> leftAttrs = left().output();
         List<Attribute> rightAttrs = right().output();
-        if (hasPackedLabels(leftAttrs) || hasPackedLabels(rightAttrs)) {
+        if (hasTimeSeriesMetadata(leftAttrs) || hasTimeSeriesMetadata(rightAttrs)) {
             return false;
         }
         return extractLabelNames(leftAttrs).equals(extractLabelNames(rightAttrs)) == false;
     }
 
-    /** Whether the operand carries a packed {@code _timeseries} column, i.e. does not name every label it exposes. */
-    private static boolean hasPackedLabels(List<Attribute> attrs) {
+    /** Whether the operand carries time series metadata, so it does not name every label it exposes. */
+    private static boolean hasTimeSeriesMetadata(List<Attribute> attrs) {
         return attrs.stream().anyMatch(attribute -> MetadataAttribute.isTimeSeriesAttributeName(attribute.name()));
     }
 
@@ -235,7 +298,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         Set<String> labels = new HashSet<>();
         for (Attribute attr : attrs) {
             String name = attr.name();
-            if (name.equals("value") == false) {
+            if (name.equals("value") == false && MetadataAttribute.isTimeSeriesAttributeName(name) == false) {
                 labels.add(name);
             }
         }
@@ -310,40 +373,98 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return false;
     }
 
-    /** Translates explicit vector matching as a join; other binary operators compose over a shared frame. */
+    /**
+     * Translates explicit vector matching as a join, and other binary operators compose over a shared frame. With the time
+     * series metadata functions a join matches on the operands' time series metadata wherever one of them carries it.
+     */
     @Override
     public IntermediateResult translate(TranslationContext context) {
-        if (match().filter() == VectorMatch.Filter.NONE && match().grouping() == Joining.NONE) {
-            boolean scalarOperand = left().resolved() && getType(left()) == SCALAR || right().resolved() && getType(right()) == SCALAR;
-            boolean nestedMatch = anyMatchVectorBinaryOperator(left()) || anyMatchVectorBinaryOperator(right());
-            // Operands over one label set fold into a shared aggregate. Different concrete label sets match like
-            // Prometheus does, pair by pair on the actual labels, which only the join expresses. A count_values operand
-            // aggregates twice, so it cannot share a single aggregate with the other operand either.
-            boolean countValues = CountValuesAggregate.usesCountValues(left()) || CountValuesAggregate.usesCountValues(right());
-            if (scalarOperand || (nestedMatch == false && countValues == false && hasMismatchedLabelSets() == false)) {
-                return translateAggregate(context);
+        if (canFoldIntoAggregate()) {
+            return requiresIndependentPipelines(context) ? joinOnTimeSeriesMetadata(context) : translateAggregate(context);
+        }
+        return matchesOnTimeSeriesMetadata() ? joinOnTimeSeriesMetadata(context) : translateJoin(context);
+    }
+
+    private boolean canFoldIntoAggregate() {
+        if (match.filter() != VectorMatch.Filter.NONE || match.grouping() != Joining.NONE) {
+            return false;
+        }
+        boolean scalarOperand = left().resolved() && getType(left()) == SCALAR || right().resolved() && getType(right()) == SCALAR;
+        boolean nestedMatch = anyMatchVectorBinaryOperator(left()) || anyMatchVectorBinaryOperator(right());
+        // Operands over one label set fold into a shared aggregate. Different concrete label sets match like
+        // Prometheus does, pair by pair on the actual labels, which only the join expresses. A count_values operand
+        // aggregates twice, so it cannot share a single aggregate with the other operand either.
+        boolean countValues = CountValuesAggregate.usesCountValues(left()) || CountValuesAggregate.usesCountValues(right());
+        return scalarOperand || (nestedMatch == false && countValues == false && hasMismatchedLabelSets() == false);
+    }
+
+    /**
+     * Operands that keep labels in their time series metadata have no concrete columns to key on, and a match on {@code __name__}
+     * needs the metric name, which a source may not store although the selector names the metric.
+     */
+    private boolean matchesOnTimeSeriesMetadata() {
+        return enableTsMetaFunctions
+            && (hasTimeSeriesMetadata(left().output()) || hasTimeSeriesMetadata(right().output()) || matchesOnMetricNames());
+    }
+
+    private boolean matchesOnMetricNames() {
+        return (listsMetricName() || match.groupingLabels().contains(LabelMatcher.NAME))
+            && (PromqlLabels.metricName(left()) != null || PromqlLabels.metricName(right()) != null);
+    }
+
+    private boolean listsMetricName() {
+        return match.filter() == VectorMatch.Filter.ON && match.filterLabels().contains(LabelMatcher.NAME);
+    }
+
+    /**
+     * Different metrics stored by name, as remote write does, are separate series. Folding both into one aggregate pairs
+     * none of them, so they match as two pipelines.
+     */
+    private boolean requiresIndependentPipelines(TranslationContext context) {
+        return enableTsMetaFunctions
+            && context.cmd().storesMetricName()
+            && readsDifferentMetrics()
+            && (hasTimeSeriesMetadata(left().output()) || hasTimeSeriesMetadata(right().output()));
+    }
+
+    private boolean readsDifferentMetrics() {
+        Set<String> leftNames = metricNames(left());
+        Set<String> rightNames = metricNames(right());
+        return leftNames.isEmpty() == false && rightNames.isEmpty() == false && leftNames.equals(rightNames) == false;
+    }
+
+    private static Set<String> metricNames(LogicalPlan plan) {
+        Set<String> names = new HashSet<>();
+        for (Selector selector : plan.collect(Selector.class)) {
+            if (selector instanceof LiteralSelector == false && selector.series() instanceof Attribute series) {
+                names.add(series.name());
             }
         }
-        return translateJoin(context);
+        return names;
     }
 
     /** Composes a binary operator as an expression over the operands' shared aggregate. */
     private IntermediateResult translateAggregate(TranslationContext context) {
         // Arithmetic and a bool comparison drop the metric name; so do both operands, folding into one frame.
-        context = dropMetricName ? context.withoutMetricName() : context;
-        IntermediateResult left = context.translate(left());
+        TranslationContext frame = dropMetricName ? context.withoutMetricName() : context;
+        IntermediateResult left = frame.translate(left());
         Expression leftExpr = new ToDouble(left.value().source(), left.value());
-        if (this instanceof VectorBinaryComparison comp && comp.filterMode()) {
+        if (filterMode()) {
             return left.with(left.plan(), left.schema(), leftExpr);
         }
 
-        IntermediateResult right = context.translate(right());
+        IntermediateResult right = frame.translate(right());
         Expression rightExpr = new ToDouble(right.value().source(), right.value());
-        Expression binaryExpr = binaryOp().asFunction().create(source(), leftExpr, rightExpr, context.configuration());
+        Expression binaryExpr = binaryOp().asFunction().create(source(), leftExpr, rightExpr, frame.configuration());
 
         LogicalPlan plan;
         Expression filter;
         if (left.kind().afterInitialAggregation && right.kind().afterInitialAggregation) {
+            // Whether one aggregate computes both operands shows only once they are translated. Where it cannot, the
+            // operands join on their time series metadata instead of failing on the mismatched groupings.
+            if (enableTsMetaFunctions && returnsScalarOperand() == false && groupsAlike(left, right) == false) {
+                return joinOnTimeSeriesMetadata(context);
+            }
             plan = emitBinaryOperatorAggregateExpression(left, right);
             filter = null;
         } else {
@@ -354,8 +475,201 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         Kind kind = left.kind().afterInitialAggregation || right.kind().afterInitialAggregation
             ? Kind.AFTER_INITIAL_AGGREGATE
             : Kind.BEFORE_INITIAL_AGGREGATE;
-        IntermediateResult result = context.eval(new IntermediateResult(plan, shape, null, left.step(), filter, kind), binaryExpr);
-        return dropMetricName ? context.withoutMetricName(result) : result;
+        IntermediateResult result = frame.eval(new IntermediateResult(plan, shape, null, left.step(), filter, kind), binaryExpr);
+        return dropMetricName ? frame.withoutMetricName(result) : result;
+    }
+
+    private boolean returnsScalarOperand() {
+        return PromqlPlan.returnsScalar(left()) || PromqlPlan.returnsScalar(right());
+    }
+
+    /**
+     * Whether the operands' aggregates group by the same labels. An operand grouped by its time series metadata groups by
+     * its own series, which never line up with the other operand's.
+     */
+    private static boolean groupsAlike(IntermediateResult left, IntermediateResult right) {
+        if (left.schema().isOpen() || right.schema().isOpen()) {
+            return false;
+        }
+        List<Aggregate> leftAggregates = left.plan().collect(Aggregate.class);
+        List<Aggregate> rightAggregates = right.plan().collect(Aggregate.class);
+        return leftAggregates.isEmpty()
+            || rightAggregates.isEmpty()
+            || sameGroupings(leftAggregates.getFirst(), rightAggregates.getFirst());
+    }
+
+    private static boolean sameGroupings(Aggregate left, Aggregate right) {
+        return left.groupings().size() == right.groupings().size() && groupingNames(left).equals(groupingNames(right));
+    }
+
+    private static Set<String> groupingNames(Aggregate aggregate) {
+        Set<String> names = new HashSet<>();
+        for (Expression grouping : aggregate.groupings()) {
+            if (grouping instanceof NamedExpression ne) {
+                names.add(ne.name());
+            }
+        }
+        return names;
+    }
+
+    /**
+     * Joins the operands on their time series metadata: each side's signature, the labels the match compares, is the join
+     * key next to the step, and the result's time series metadata is the probe side's with the {@code group_x} labels
+     * written in.
+     */
+    private IntermediateResult joinOnTimeSeriesMetadata(TranslationContext context) {
+        PromqlCommand cmd = context.cmd();
+        TranslationContext operands = context.withRequired(open());
+        IntermediateResult left = operands.translateIntermediate(left(), new NameId(), new NameId());
+        IntermediateResult right = operands.translateIntermediate(right(), new NameId(), new NameId());
+        Input oriented = orient(cmd, left, right);
+        Input sides = oriented.withSides(pin(context, oriented.probe()), pin(context, oriented.build()));
+        IntermediateResult probe = sides.probe();
+        IntermediateResult build = sides.build();
+
+        Attribute probeMetadata = timeSeriesMetadata(probe.plan());
+        Alias probeSignature = signature(context, probeMetadata, sides.probeOperand());
+        LogicalPlan probePlan = new Eval(cmd.source(), probe.plan(), List.of(probeSignature));
+
+        Attribute buildMetadata = timeSeriesMetadata(build.plan());
+        Alias buildSignature = signature(context, buildMetadata, sides.buildOperand());
+        var buildColumns = new ArrayList<Alias>(List.of(buildSignature));
+        List<Attribute> added = new ArrayList<>(List.of(build.valueColumn()));
+        Map<String, Expression> includes = new HashMap<>();
+        for (String included : match.groupingLabels()) {
+            Alias column = new Alias(cmd.source(), included, includeValue(context, buildMetadata, sides.buildOperand(), included));
+            buildColumns.add(column);
+            added.add(column.toAttribute());
+            includes.put(included, column.toAttribute());
+        }
+        // The build side's time series metadata and signature only serve the join, so the result does not carry them.
+        List<Attribute> buildFields = List.of(build.step(), buildSignature.toAttribute());
+        var projection = new ArrayList<NamedExpression>(buildFields);
+        projection.addAll(added);
+        LogicalPlan buildPlan = new Project(cmd.source(), new Eval(cmd.source(), build.plan(), buildColumns), projection);
+
+        LogicalPlan join = new HashJoin(
+            cmd.source(),
+            probePlan,
+            buildPlan,
+            List.of(probe.step(), probeSignature.toAttribute()),
+            buildFields,
+            added,
+            joinKind()
+        );
+        Expression metadata = resultTimeSeriesMetadata(context, probeMetadata, includes);
+        return finishOnTimeSeriesMetadata(context, join, probe.step(), sides.leftValue(), sides.rightValue(), metadata);
+    }
+
+    /**
+     * The joined rows under the result's time series metadata {@code metadata}, read out into the labels this operator
+     * declares and the ones the enclosing translation asks for.
+     */
+    private IntermediateResult finishOnTimeSeriesMetadata(
+        TranslationContext context,
+        LogicalPlan join,
+        Attribute step,
+        Expression left,
+        Expression right,
+        Expression metadata
+    ) {
+        Alias resultMetadata = new Alias(source(), MetadataAttribute.TIMESERIES, metadata, new NameId());
+        IntermediateResult joined = finishJoin(context, open(), join, step, left, right, List.of(resultMetadata));
+        var declared = new TreeSet<String>();
+        for (Attribute attribute : output()) {
+            if (MetadataAttribute.isTimeSeriesAttributeName(attribute.name()) == false) {
+                declared.add(TranslationContext.mapFinite(attribute));
+            }
+        }
+        var columns = new LinkedHashSet<>(context.required().labels());
+        columns.addAll(declared);
+        Set<Set<String>> skips = Set.of();
+        if (hasTimeSeriesMetadata(output())) {
+            skips = context.required().isOpen() ? context.required().skips() : open().skips();
+        }
+        TranslationSchema wanted = new TranslationSchema(columns, skips);
+        Attribute metadataColumn = resultMetadata.toAttribute();
+        return context.fromTimeSeriesMetadata(joined.plan(), metadataColumn, wanted, declared, joined.valueColumn(), joined.step());
+    }
+
+    /**
+     * The labels the match compares, the join key. Prometheus leaves {@code __name__} out of a signature unless {@code on}
+     * lists it, and a source that stores no {@code __name__} still reads one metric per selector, which such an {@code on}
+     * compares.
+     */
+    private Alias signature(TranslationContext context, Attribute metadata, LogicalPlan operand) {
+        String metric = listsMetricName() ? PromqlLabels.metricName(operand) : null;
+        Expression compared = metric == null ? metadata : withMetricName(context, metadata, metric);
+        Expression signature;
+        if (match.filter() == VectorMatch.Filter.ON) {
+            signature = filterLabels(context, compared, match.filterLabels(), false);
+        } else {
+            var ignored = new TreeSet<>(match.filterLabels());
+            ignored.add(LabelMatcher.NAME);
+            signature = filterLabels(context, compared, ignored, true);
+        }
+        return new Alias(context.cmd().source(), TranslationContext.SIGNATURE, signature);
+    }
+
+    private static Expression withMetricName(TranslationContext context, Expression metadata, String metric) {
+        Source source = metadata.source();
+        Literal name = Literal.keyword(source, LabelMatcher.NAME);
+        return new Case(
+            source,
+            new IsNull(source, new TimeSeriesMetadataPath(source, metadata, name, context.roots())),
+            List.of(
+                new TimeSeriesMetadataSet(
+                    source,
+                    metadata,
+                    name,
+                    Literal.keyword(source, metric),
+                    context.labelPath(LabelMatcher.NAME),
+                    context.roots()
+                ),
+                metadata
+            )
+        );
+    }
+
+    /** A {@code group_x (__name__)} copies the metric name, which the one side may not store although its selector names it. */
+    private static Expression includeValue(TranslationContext context, Expression oneMetadata, LogicalPlan oneOperand, String included) {
+        Source source = oneMetadata.source();
+        Literal label = Literal.keyword(source, context.labelName(included));
+        Expression stored = new TimeSeriesMetadataPath(source, oneMetadata, label, context.roots());
+        String metric = LabelMatcher.NAME.equals(included) ? PromqlLabels.metricName(oneOperand) : null;
+        return metric == null ? stored : new Coalesce(source, stored, List.of(Literal.keyword(source, metric)));
+    }
+
+    /** Prometheus' {@code resultMetric}, the many side's labels narrowed by a one-to-one match with {@code group_x} labels copied in. */
+    private Expression resultTimeSeriesMetadata(TranslationContext context, Expression many, Map<String, Expression> includes) {
+        Expression metadata = many;
+        if (dropMetricName) {
+            metadata = filterLabels(context, metadata, List.of(LabelMatcher.NAME), true);
+        }
+        if (match.grouping() == Joining.NONE && match.filter() != VectorMatch.Filter.NONE) {
+            metadata = filterLabels(context, metadata, match.filterLabels(), match.filter() != VectorMatch.Filter.ON);
+        }
+        for (String included : match.groupingLabels()) {
+            Source source = metadata.source();
+            metadata = new TimeSeriesMetadataSet(
+                source,
+                metadata,
+                Literal.keyword(source, context.labelName(included)),
+                includes.get(included),
+                context.labelPath(included),
+                context.roots()
+            );
+        }
+        return metadata;
+    }
+
+    /** {@code metadata} with only {@code labels}, or without them when {@code exclude}. */
+    private static Expression filterLabels(TranslationContext context, Expression metadata, Collection<String> labels, boolean exclude) {
+        Source source = metadata.source();
+        List<Expression> names = new TreeSet<>(labels.stream().map(context::labelName).toList()).stream()
+            .<Expression>map(name -> Literal.keyword(source, name))
+            .toList();
+        return new TimeSeriesMetadataFilter(source, metadata, names, exclude, context.roots());
     }
 
     /**
@@ -372,40 +686,32 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * column under the enclosing translation's step identity, and a label the match dropped null-fills rather than leaking
      * from an operand.
      */
-    public IntermediateResult translateJoin(TranslationContext context) {
+    private IntermediateResult translateJoin(TranslationContext context) {
         // A join result is finite: its label set is the operator schema plus whatever the enclosing translation asks
-        // for by name (null-filled when the match dropped it). Packed columns stop here as they do at a `by`.
+        // for by name (null-filled when the match dropped it). Time series metadata stops here as it does at a `by`.
         TranslationSchema schema = union(finite(TranslationContext.mapFinite(output())), finite(context.required().labels()));
         TranslationSchema childSchema = schema;
-        VectorMatch match = match();
         if (match.filter() == VectorMatch.Filter.ON) {
             childSchema = union(childSchema, finite(match.filterLabels()));
         } else if (match.filter() == VectorMatch.Filter.IGNORING) {
-            // The key is each operand's own label set minus the ignored labels: a packed column for an opaque operand.
+            // The key is each operand's own label set minus the ignored labels: its time series metadata without them.
             childSchema = union(childSchema, open(match.filterLabels()));
         } else {
             // No on/ignoring: the key is each operand's whole label set. The verifier admits only operands with
             // concrete label sets here, so the operator's declared output already names every label of both sides
             // and the schema needs no widening.
             assert match.filter() == VectorMatch.Filter.NONE : "unexpected vector match filter " + match.filter();
-            assert hasPackedLabels(left().output()) == false && hasPackedLabels(right().output()) == false
+            assert hasTimeSeriesMetadata(left().output()) == false && hasTimeSeriesMetadata(right().output()) == false
                 : "invariant: an unmatched join needs operands with concrete label sets [" + sourceText() + "]";
         }
         TranslationContext childTranslation = context.withRequired(childSchema);
         List<Attribute> declared = output();
         IntermediateResult left = childTranslation.translateIntermediate(left(), new NameId(), new NameId());
         IntermediateResult right = childTranslation.translateIntermediate(right(), new NameId(), new NameId());
-        // Orientation: the probe side keeps its identities; the build side is re-identified so a self-join of
-        // structurally identical operands has distinct attributes on each side.
-        boolean probeRight = match.grouping() == Joining.RIGHT;
-        IntermediateResult probe = probeRight ? right : left;
-        IntermediateResult build = reidentify(context.cmd(), probeRight ? left : right);
-        Expression leftValue = probeRight ? build.value() : probe.value();
-        Expression rightValue = probeRight ? probe.value() : build.value();
-
-        LogicalPlan join = emitJoin(context, probe, build, keyLabels(left, right));
-        List<NamedExpression> output = bindOutput(schema, declared, probe, build);
-        return bindResult(context, schema, leftValue, rightValue, probe.step(), join, output);
+        Input sides = orient(context.cmd(), left, right);
+        LogicalPlan join = emitJoin(context, sides.probe(), sides.build(), keyLabels(left, right));
+        List<NamedExpression> labels = bindOutput(schema, declared, sides.probe(), sides.build());
+        return finishJoin(context, schema, join, sides.probe().step(), sides.leftValue(), sides.rightValue(), labels);
     }
 
     /**
@@ -426,42 +732,60 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     }
 
     /**
-     * The operator's value computed on the joined rows, then the finished table: value and step exposed under this
-     * frame's identities, null-fills defined, comparison filter mode applied, and everything else projected away.
+     * The operator's value computed on the joined rows from the {@code left} and {@code right} operand values, then the
+     * finished table: value and {@code step} exposed under this frame's identities, {@code labels} defined, comparison
+     * filter mode applied, and everything else projected away.
+     * A {@code group_x} match needs a unique one side, which the guard checks on the result labels, so with it they are
+     * defined below the guard.
      */
-    private IntermediateResult bindResult(
+    private IntermediateResult finishJoin(
         TranslationContext context,
         TranslationSchema schema,
-        Expression leftValue,
-        Expression rightValue,
-        Attribute step,
         LogicalPlan join,
-        List<NamedExpression> output
+        Attribute step,
+        Expression left,
+        Expression right,
+        List<? extends NamedExpression> labels
     ) {
         PromqlCommand cmd = context.cmd();
-        Expression lhsExpr = new ToDouble(leftValue.source(), leftValue);
-        Expression rhsExpr = new ToDouble(rightValue.source(), rightValue);
-        Expression value = binaryOp().asFunction().create(source(), lhsExpr, rhsExpr, context.configuration());
-        Expression filter = null;
-        if (this instanceof VectorBinaryComparison comparison) {
-            filter = comparison.filterMode() ? value : null;
-            value = comparison.filterMode() ? lhsExpr : new ToDouble(value.source(), value);
+        List<Attribute> labelColumns = labels.stream().map(NamedExpression::toAttribute).toList();
+        List<Alias> labelDefinitions = defined(labels);
+        LogicalPlan plan = join;
+        if (enableTsMetaFunctions && match.grouping() != Joining.NONE) {
+            if (labelDefinitions.isEmpty() == false) {
+                plan = new Eval(cmd.source(), plan, labelDefinitions);
+            }
+            plan = addUniqueGuard(cmd.source(), plan, step, labelColumns);
+            labelDefinitions = List.of();
         }
+        Expression lhs = new ToDouble(left.source(), left);
+        Expression rhs = new ToDouble(right.source(), right);
+        Expression result = binaryOp().asFunction().create(source(), lhs, rhs, context.configuration());
         // Expose the step under the enclosing frame's step identity so enclosing translations (union branches, parent
         // aggregates) resolve it by id, not just by name.
         Alias stepAlias = new Alias(step.source(), step.name(), step, context.stepAttr().id());
-        Alias valueAlias = new Alias(source(), cmd.valueColumnName(), value, new NameId());
-        List<Alias> definitions = new ArrayList<>(List.of(valueAlias, stepAlias));
-        definitions.addAll(defined(output));
-        LogicalPlan plan = new Eval(cmd.source(), join, definitions);
-        if (filter != null) {
-            plan = new Filter(source(), plan, filter);
+        Alias valueAlias = new Alias(
+            source(),
+            cmd.valueColumnName(),
+            filterMode() ? lhs : new ToDouble(result.source(), result),
+            new NameId()
+        );
+        var definitions = new ArrayList<Alias>(List.of(valueAlias, stepAlias));
+        definitions.addAll(labelDefinitions);
+        plan = new Eval(cmd.source(), plan, definitions);
+        if (filterMode()) {
+            plan = new Filter(source(), plan, result);
         }
-        List<NamedExpression> projected = new ArrayList<>(List.of(valueAlias.toAttribute(), stepAlias.toAttribute()));
-        output.forEach(column -> projected.add(column.toAttribute()));
-        plan = new Project(cmd.source(), plan, projected);
-
-        return new IntermediateResult(plan, schema, valueAlias.toAttribute(), stepAlias.toAttribute(), null, Kind.AFTER_INITIAL_AGGREGATE);
+        var output = new ArrayList<NamedExpression>(List.of(valueAlias.toAttribute(), stepAlias.toAttribute()));
+        output.addAll(labelColumns);
+        return new IntermediateResult(
+            new Project(cmd.source(), plan, output),
+            schema,
+            valueAlias.toAttribute(),
+            stepAlias.toAttribute(),
+            null,
+            Kind.AFTER_INITIAL_AGGREGATE
+        );
     }
 
     /**
@@ -483,8 +807,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     /** The inner join of the two operands on step plus the packed match key. */
     private LogicalPlan emitJoin(TranslationContext context, IntermediateResult probe, IntermediateResult build, List<String> keyLabels) {
         PromqlCommand cmd = context.cmd();
-        Input probeInput = emitInput(context, probe, keyLabels);
-        Input buildInput = emitInput(context, build, keyLabels);
+        KeyedSide probeInput = emitInput(context, probe, keyLabels);
+        KeyedSide buildInput = emitInput(context, build, keyLabels);
 
         // The build side carries its join fields plus what the join adds: its value and the group_x labels. Neither can
         // already be a join field (the step, or the freshly packed key), so the two lists are disjoint.
@@ -493,15 +817,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         projection.addAll(added);
         LogicalPlan buildPlan = new Project(cmd.source(), buildInput.plan(), projection);
 
-        return new HashJoin(
-            cmd.source(),
-            probeInput.plan(),
-            buildPlan,
-            probeInput.fields(),
-            buildInput.fields(),
-            added,
-            match.grouping() == Joining.NONE ? HashJoin.Kind.PROMQL_ONE_TO_ONE : HashJoin.Kind.PROMQL_MANY_TO_ONE
-        );
+        return new HashJoin(cmd.source(), probeInput.plan(), buildPlan, probeInput.fields(), buildInput.fields(), added, joinKind());
     }
 
     /** The columns the join adds from the build side: its value and the labels a group_x modifier copies over. */
@@ -518,22 +834,22 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     }
 
     /** One side's plan with its match key defined and packed next to step; step alone when the key is empty. */
-    private Input emitInput(TranslationContext context, IntermediateResult input, List<String> keyLabels) {
+    private KeyedSide emitInput(TranslationContext context, IntermediateResult input, List<String> keyLabels) {
         PromqlCommand cmd = context.cmd();
         List<NamedExpression> key = joinKey(context, input, keyLabels);
         List<Alias> nullFills = defined(key);
         LogicalPlan plan = nullFills.isEmpty() ? input.plan() : new Eval(cmd.source(), input.plan(), nullFills);
         if (key.isEmpty()) {
-            return new Input(plan, List.of(input.step()));
+            return new KeyedSide(plan, List.of(input.step()));
         }
         List<Attribute> keyColumns = key.stream().map(NamedExpression::toAttribute).toList();
         Attribute packed = new ReferenceAttribute(cmd.source(), null, PackDims.PACKED_FIELD_NAME, DataType.KEYWORD);
-        return new Input(new PackDims(cmd.source(), plan, keyColumns, packed), List.of(input.step(), packed));
+        return new KeyedSide(new PackDims(cmd.source(), plan, keyColumns, packed), List.of(input.step(), packed));
     }
 
     /**
-     * The operand's match key columns: its packed columns surviving the ignored labels (an opaque operand under
-     * ignoring), then the shared key labels, each as the operand's own column or a null where it lacks the label.
+     * The operand's match key columns: its time series metadata without the ignored labels, then the shared key labels,
+     * each as the operand's own column or a null where it lacks the label.
      */
     private List<NamedExpression> joinKey(TranslationContext context, IntermediateResult input, List<String> keyLabels) {
         var key = new ArrayList<NamedExpression>();
@@ -580,6 +896,60 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return output;
     }
 
+    /** The probe side keeps its identities. The build side is re-identified so a self-join has distinct attributes on each side. */
+    private Input orient(PromqlCommand cmd, IntermediateResult left, IntermediateResult right) {
+        boolean swapped = match.grouping() == Joining.RIGHT;
+        IntermediateResult probe = swapped ? right : left;
+        IntermediateResult build = reidentify(cmd, swapped ? left : right);
+        return new Input(probe, build, swapped ? right() : left(), swapped ? left() : right(), swapped);
+    }
+
+    private HashJoin.Kind joinKind() {
+        return match.grouping() == Joining.NONE ? HashJoin.Kind.PROMQL_ONE_TO_ONE : HashJoin.Kind.PROMQL_MANY_TO_ONE;
+    }
+
+    /**
+     * A side down to its value, step and time series metadata, without the steps it has no sample at. A leftover column
+     * misaligns the join's fields (#158164).
+     */
+    private static IntermediateResult pin(TranslationContext context, IntermediateResult side) {
+        PromqlCommand cmd = context.cmd();
+        Alias value = new Alias(
+            cmd.source(),
+            TemporaryNameGenerator.locallyUniqueTemporaryName(cmd.valueColumnName()),
+            new ToDouble(cmd.source(), side.valueColumn())
+        );
+        Alias metadata = new Alias(cmd.source(), MetadataAttribute.TIMESERIES, context.timeSeriesMetadata(side));
+        Attribute valueColumn = TranslationContext.pinned(value);
+        LogicalPlan sampled = new Filter(
+            cmd.source(),
+            new Eval(cmd.source(), side.plan(), List.of(value, metadata)),
+            new IsNotNull(cmd.source(), valueColumn)
+        );
+        LogicalPlan plan = new Project(cmd.source(), sampled, List.of(valueColumn, side.step(), metadata.toAttribute()));
+        return new IntermediateResult(plan, side.schema(), valueColumn, side.step(), null, side.kind());
+    }
+
+    private static Attribute timeSeriesMetadata(LogicalPlan plan) {
+        for (Attribute attribute : plan.output()) {
+            if (MetadataAttribute.isTimeSeriesAttributeName(attribute.name())) {
+                return attribute;
+            }
+        }
+        throw new IllegalStateException("expected " + MetadataAttribute.TIMESERIES + " in " + plan);
+    }
+
+    /** Prometheus rejects {@code group_left}/{@code group_right} when the one side is not unique. */
+    private static LogicalPlan addUniqueGuard(Source source, LogicalPlan plan, Attribute step, List<Attribute> labels) {
+        Attribute packed = PackDims.newPackedAttribute(
+            source,
+            TemporaryNameGenerator.locallyUniqueTemporaryName(PackDims.PACKED_FIELD_NAME)
+        );
+        var keys = new ArrayList<>(List.of(step));
+        keys.addAll(labels);
+        return new DistinctBy(source, new PackDims(source, plan, keys, packed), packed, true);
+    }
+
     /** The columns among {@code columns} defined inline (aliases) rather than carried by the plan. */
     private static List<Alias> defined(List<? extends NamedExpression> columns) {
         return columns.stream().filter(Alias.class::isInstance).map(Alias.class::cast).toList();
@@ -613,22 +983,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         var rightAgg = right.plan().collect(Aggregate.class).getFirst();
 
         var result = left.plan().transformDown(Aggregate.class, leftAgg -> {
-            Set<String> leftGroupingNames = new HashSet<>();
-            for (Expression grouping : leftAgg.groupings()) {
-                if (grouping instanceof NamedExpression ne) {
-                    leftGroupingNames.add(ne.name());
-                }
-            }
-            Set<String> rightGroupingNames = new HashSet<>();
-            for (Expression grouping : rightAgg.groupings()) {
-                if (grouping instanceof NamedExpression ne) {
-                    rightGroupingNames.add(ne.name());
-                }
-            }
-            boolean groupingsCompatible = leftAgg.groupings().size() == rightAgg.groupings().size()
-                && leftGroupingNames.equals(rightGroupingNames);
-
-            if (groupingsCompatible == false) {
+            if (sameGroupings(leftAgg, rightAgg) == false) {
                 throw new VerificationException("binary operations between vectors with mismatched grouping keys are not yet supported");
             }
 
